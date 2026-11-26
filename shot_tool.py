@@ -319,7 +319,7 @@ class Screen:
         m = TAB_RE.match(label(n))
         return m.group(1).strip() if m else ""
 
-    def targets(self, limit=25, tabs=True, top=True):
+    def targets(self, limit=400, tabs=True, top=True):
         if self.is_modal(): return []           # dialogs / sheets: photograph only, never press inside
         cats = {0: [], 1: [], 2: [], 3: []}
         seen = set()
@@ -330,7 +330,8 @@ class Screen:
             if "EditText" in n["cls"]: continue
             if not (n["click"] or (n["focus"] and label(n) and "Edit" not in n["cls"])): continue
             lab = label(n)
-            if lab and EXCLUDE.search(lab): continue
+            is_row = "\n" in lab or len(lab) > 40
+            if lab and not is_row and EXCLUDE.search(lab): continue
             if n["rid"] and EXCLUDE.search(n["rid"].split("/")[-1]): continue
             c = ((x1 + x2) // 2, (y1 + y2) // 2)
             if c in seen: continue
@@ -345,12 +346,12 @@ class Screen:
             if cat == 1 and not top: continue
             tm = re.search(r"(\d+)\s*(?:من|of)\s*\d+", lab) if cat == 0 else None
             key = (int(tm.group(1)), 0) if tm else (y1 // 40, x1)
-            cats[cat].append((key[0], key[1], c, short, cat == 0))
+            cats[cat].append((key[0], key[1], c, short, cat == 0, is_row))
         out = []
         for k in (0, 1, 3, 2):
             cats[k].sort()
-            out += cats[k][:1] if k == 3 else cats[k]
-        return [(c, lab, tab) for _, _, c, lab, tab in out][:limit]
+            out += cats[k]
+        return [(c, lab, tab, row) for _, _, c, lab, tab, row in out][:limit]
 
     def selected_tab(self):
         for n in self.nodes:
@@ -399,15 +400,14 @@ class Screen:
         def clean(n):
             t = self.tab_name(n)
             if t: return "تبويب: " + t
-            l = label(n)
-            return "" if ("\n" in l or len(l) > 40) else l      # list rows = customer data, left out
+            return label(n).replace("\n", " | ")
         buttons = [clean(n) for n in self.nodes if n["click"] and label(n) and "EditText" not in n["cls"] and label(n).strip().lower() not in BARRIER]
         buttons = [b for b in buttons if b]
-        fields = [n["desc"] or n["rid"].split("/")[-1] or "حقل" for n in self.nodes if "EditText" in n["cls"]]
+        fields = [(n["desc"] or n["rid"].split("/")[-1] or "حقل") + ((": " + n["text"]) if n["text"] else "") for n in self.nodes if "EditText" in n["cls"]]
         texts = [clean(n) for n in self.nodes if label(n) and not n["click"] and "EditText" not in n["cls"] and label(n).strip().lower() not in BARRIER]
-        texts = [t for t in texts if t and not re.fullmatch(r"[\d,.\s]+", t)]
+        texts = [t for t in texts if t]
         uniq = lambda l: list(dict.fromkeys(l))
-        return {"buttons": uniq(buttons)[:25], "fields": uniq(fields)[:15], "texts": uniq(texts)[:25]}
+        return {"buttons": uniq(buttons)[:60], "fields": uniq(fields)[:20], "texts": uniq(texts)[:60]}
 
 # ---------------------------------------------------------------- explorer
 
@@ -464,7 +464,7 @@ def stitch(images, shifts, top, bottom):
 
 
 class Explorer:
-    def __init__(self, adb, pkg, log=print, max_shots=45, max_seconds=1500, max_depth=3, stop=lambda: False, blur=True, scroll=True, max_swipes=8):
+    def __init__(self, adb, pkg, log=print, max_shots=150, max_seconds=5400, max_depth=4, stop=lambda: False, blur=True, scroll=True, max_swipes=8):
         self.blur = blur; self.scroll = scroll; self.max_swipes = max_swipes
         self.adb, self.pkg, self.log = adb, pkg, log
         self.max_shots, self.max_seconds, self.max_depth, self.stop = max_shots, max_seconds, max_depth, stop
@@ -473,6 +473,7 @@ class Explorer:
         self.t0 = time.time()
         self.taps = 0
         self.last_err = ""
+        self.shot_of = {}
         self.foreign_streak = 0
         self.abort = ""
         self.debug = None
@@ -512,7 +513,7 @@ class Explorer:
 
     def out_of_budget(self):
         return (self.stop() or self.abort or len(self.shots) >= self.max_shots or
-                time.time() - self.t0 > self.max_seconds or self.taps > 450)
+                time.time() - self.t0 > self.max_seconds or self.taps > 2500)
 
     def known(self, s):
         return any(s.similar(o) for o in self.seen)
@@ -525,6 +526,7 @@ class Explorer:
         self.seen.append(s)
         shot = {"png": data, "title": s.title(), "path": list(path), "features": s.features(), "pages": 1}
         self.shots.append(shot)
+        self.shot_of[id(s)] = shot
         self.log("%d) %s" % (len(self.shots), s.title()))
         if self.scroll and Image is not None and not s.is_modal():
             try: self.scroll_capture(s, raw, shot, list(taps))
@@ -586,7 +588,11 @@ class Explorer:
     def replay(self, taps):
         self.restart()
         for c in taps:
-            self.tap(c)
+            if c and c[0] == "scroll":
+                x, top, bottom = c[2]
+                for _ in range(c[1]): self.swipe(x, top + int((bottom - top) * 0.80), top + int((bottom - top) * 0.25))
+            else:
+                self.tap(c)
 
     def return_to(self, parent, taps):
         for _ in range(3):                      # first Back may only hide the keyboard
@@ -601,51 +607,86 @@ class Explorer:
 
     def explore(self, screen, path, taps, depth, tabs=True, top=True):
         home_tab = screen.selected_tab()
-        for c, lab, is_tab in screen.targets(tabs=tabs, top=top):
+        done, cur, page, scrolls = set(), screen, 0, []
+        while True:
+            for c, lab, is_tab, is_row in cur.targets(tabs=tabs, top=top and page == 0):
+                key = (lab, is_tab)
+                if key in done: continue
+                done.add(key)
+                if self.out_of_budget(): return
+                my_taps = taps + list(scrolls)      # how to get back to this scrolled state from the parent
+                if not self.visit(cur, c, lab, is_tab, is_row, home_tab, path, my_taps, depth): return
             if self.out_of_budget(): return
-            self.tap(c)
-            s = self.dump()
-            if s.foreign or not s.nodes:       # left the app (chooser, permission dialog, lock screen...)
-                why = ("نوافذ أخرى: " + ", ".join(s.pkgs[:3])) if s.pkgs else ("تعذر قراءة الشاشة: " + (s.raw or "؟"))
-                self.log("   left the app (%s), coming back" % why)
-                if self.debug is None:
-                    try: self.debug = self.png()
-                    except Exception: pass
-                recovered = False
-                for _ in range(3):
-                    self.back()
-                    s2 = self.dump()
-                    if not (s2.foreign or not s2.nodes): recovered = True; break
-                if recovered: self.foreign_streak = 0
-                else:
-                    self.foreign_streak += 1
-                    self.launch()
-                    if self.foreign_streak >= 3:
-                        self.abort = ("توقفت: الشاشة بقيت خارج التطبيق (%s). تأكد أن الجوال مفتوح وما فيه نافذة صلاحيات أو إشعار فوق التطبيق." % why)
-                        self.log(self.abort); return
-                cur = self.dump()
-                if not cur.similar(screen): self.replay(taps)
-                continue
-            self.foreign_streak = 0
-            if s.similar(screen):
-                continue                        # nothing changed
+            # more entries below? scroll the list and look again
+            if page >= 12: break
+            if not any(n["scroll"] for n in cur.nodes) and not cur.targets(tabs=tabs, top=top): break   # nothing to open, nothing marked scrollable
+            x, t0, b0 = cur.scroll_region()
+            self.swipe(x, t0 + int((b0 - t0) * 0.80), t0 + int((b0 - t0) * 0.25))
+            nxt = self.dump()
+            if nxt.foreign or not nxt.nodes or nxt.sig == cur.sig: break
+            page += 1
+            scrolls.append(("scroll", 1, (x, t0, b0)))
+            cur = nxt
+            sh = self.shot_of.get(id(screen))
+            if sh:                                   # entries found further down belong to this screen's feature list
+                f2 = nxt.features()
+                for k in ("buttons", "fields", "texts"):
+                    sh["features"][k] = list(dict.fromkeys(sh["features"][k] + f2[k]))[:300]
+        if page:                                # back to the top of the list
+            for _ in range(page + 1):
+                x, t0, b0 = screen.scroll_region()
+                self.swipe(x, t0 + int((b0 - t0) * 0.25), t0 + int((b0 - t0) * 0.80), 350)
+                if self.dump().similar(screen): break
+
+    def visit(self, screen, c, lab, is_tab, is_row, home_tab, path, taps, depth):
+        """Tap one entry, record the screen it opens, explore inside it, come back. False = stop everything."""
+        self.tap(c)
+        s = self.dump()
+        if s.foreign or not s.nodes:       # left the app (chooser, permission dialog, lock screen...)
+            why = ("نوافذ أخرى: " + ", ".join(s.pkgs[:3])) if s.pkgs else ("تعذر قراءة الشاشة: " + (s.raw or "؟"))
+            self.log("   left the app (%s), coming back" % why)
+            if self.debug is None:
+                try: self.debug = self.png()
+                except Exception: pass
+            recovered = False
+            for _ in range(3):
+                self.back()
+                s2 = self.dump()
+                if not (s2.foreign or not s2.nodes): recovered = True; break
+            if recovered: self.foreign_streak = 0
+            else:
+                self.foreign_streak += 1
+                self.launch()
+                if self.foreign_streak >= 3:
+                    self.abort = ("توقفت: الشاشة بقيت خارج التطبيق (%s). تأكد أن الجوال مفتوح وما فيه نافذة صلاحيات أو إشعار فوق التطبيق." % why)
+                    self.log(self.abort); return False
+            cur = self.dump()
+            if not cur.similar(screen): self.replay(taps)
+            return True
+        self.foreign_streak = 0
+        if s.similar(screen):
+            return True                         # nothing changed
+        if not is_row:
             if self.known(s):
-                cur = self.return_to(screen, taps)
-                continue
+                self.return_to(screen, taps); return True
             if not s.is_modal() and s.title() == screen.title() and not is_tab:
                 self.log("   (same screen, other filter: %s) skipped" % (lab or "?"))
                 self.seen.append(s)
-                continue
-            self.record(s, path + [lab or "؟"], taps + [c])
-            if depth + 1 < self.max_depth:
-                self.explore(s, path + [lab or "؟"], taps + [c], depth + 1, tabs=False, top=False)
-            if self.out_of_budget(): return
-            if is_tab and home_tab:             # tabs are siblings: switch back, never press Back (it would leave the app)
-                self.tap(home_tab)
-                cur = self.dump()
-                if not cur.similar(screen): self.return_to(screen, taps)
-            else:
-                self.return_to(screen, taps)
+                return True
+        elif self.known(s) and any(s.sig == o.sig for o in self.seen):
+            self.return_to(screen, taps); return True
+        child_taps = taps + [c]
+        self.record(s, path + [lab or "؟"], child_taps)
+        if depth + 1 < self.max_depth:
+            self.explore(s, path + [lab or "؟"], child_taps, depth + 1, tabs=False, top=False)
+        if self.out_of_budget(): return True
+        if is_tab and home_tab:             # tabs are siblings: switch back, never press Back (it would leave the app)
+            self.tap(home_tab)
+            cur = self.dump()
+            if not cur.similar(screen): self.return_to(screen, taps)
+        else:
+            self.return_to(screen, taps)
+        return True
 
     def run(self):
         self.restart()
@@ -676,7 +717,7 @@ def blur_regions(png, rects):
     b = io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
 
 
-def shrink(png, width=720, q=78):
+def shrink(png, width=720, q=72):
     if Image is None: return png, "png"
     im = Image.open(io.BytesIO(png)).convert("RGB")
     if im.width > width:
@@ -709,7 +750,7 @@ def build_features(info, pkg, shots):
         if s.get("pages", 1) > 1: L.append("- صورة طويلة: %d شاشات متتالية بالتمرير" % s["pages"])
         if f["buttons"]: L.append("- الأزرار والقوائم: " + "، ".join(f["buttons"]))
         if f["fields"]: L.append("- الحقول: " + "، ".join(f["fields"]))
-        if f["texts"]: L.append("- نصوص ظاهرة: " + "، ".join(f["texts"][:15]))
+        if f["texts"]: L.append("- نصوص ظاهرة: " + "، ".join(f["texts"][:40]))
         data.append({"index": i, "file": s["file"], "title": s["title"], "path": s["path"], **f})
     L += ["", "## مسودة وصف (للمراجعة)", ""]
     for i, s in enumerate(shots, 1):
@@ -804,9 +845,9 @@ def gui():
     tk.Entry(row, textvariable=apk_var, font=font).pack(side="left", fill="x", expand=True)
     tk.Button(row, text="اختر ملف APK", font=font, command=lambda: apk_var.set(filedialog.askopenfilename(filetypes=[("APK", "*.apk")]))).pack(side="left", padx=4)
     tk.Checkbutton(root, text="ثبّت الـAPK على الجوال أولاً (إذا ما تبي، علّم الخيار وخلّه فاضي وحدد التطبيق المثبت)", variable=inst_var, font=font).pack(anchor="e", padx=10)
-    blur_var = tk.BooleanVar(value=True); scroll_var = tk.BooleanVar(value=True)
+    blur_var = tk.BooleanVar(value=False); scroll_var = tk.BooleanVar(value=True)
     tk.Checkbutton(root, text="التمرير لتصوير المحتوى اللي تحت الشاشة (صورة طويلة)", variable=scroll_var, font=font).pack(anchor="e", padx=10)
-    tk.Checkbutton(root, text="تمويه تلقائي لقوائم العملاء والحقول المكتوبة داخل اللقطات", variable=blur_var, font=font).pack(anchor="e", padx=10)
+    tk.Checkbutton(root, text="تمويه الأسماء والأرقام (اختياري، افتراضياً بدون تمويه)", variable=blur_var, font=font).pack(anchor="e", padx=10)
     row2 = tk.Frame(root); row2.pack(fill="x", padx=10, pady=4)
     tk.Label(row2, text="أو اختر تطبيقاً مثبتاً على الجوال:", font=font).pack(side="right")
     tk.Button(row2, text="حمّل قائمة التطبيقات", font=font, command=lambda: load_pk()).pack(side="right", padx=6)
@@ -917,7 +958,7 @@ def main():
     ap.add_argument("--apk"); ap.add_argument("--package"); ap.add_argument("--out", default="")
     ap.add_argument("--no-install", action="store_true"); ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--serial"); ap.add_argument("--adb"); ap.add_argument("--max-shots", type=int, default=40)
-    ap.add_argument("--max-seconds", type=int, default=900); ap.add_argument("--no-blur", action="store_true"); ap.add_argument("--no-scroll", action="store_true")
+    ap.add_argument("--max-seconds", type=int, default=900); ap.add_argument("--blur", action="store_true"); ap.add_argument("--no-scroll", action="store_true")
     a = ap.parse_args()
     if not (a.apk or a.package):
         return gui()
@@ -926,7 +967,7 @@ def main():
         ds = [d for d in adb.devices() if d[1] == "device"]
         if not ds: print("no device"); return 2
         adb.serial = ds[0][0]
-    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds, blur=not a.no_blur, scroll=not a.no_scroll)
+    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds, blur=a.blur, scroll=not a.no_scroll)
     out = a.out or (pkg.split(".")[-1] + "-screenshots.zip")
     if os.path.isdir(out): out = os.path.join(out, pkg.split(".")[-1] + "-screenshots.zip")
     print("saved", out, write_zip(out, info, pkg, shots, **process.extra), "bytes")
