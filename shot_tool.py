@@ -343,9 +343,11 @@ class Screen:
             elif y1 < 0.16 * self.H: cat = 1
             else: cat = 2
             if cat == 1 and not top: continue
-            cats[cat].append((y1 // 40, x1, c, short, cat == 0))
+            tm = re.search(r"(\d+)\s*(?:من|of)\s*\d+", lab) if cat == 0 else None
+            key = (int(tm.group(1)), 0) if tm else (y1 // 40, x1)
+            cats[cat].append((key[0], key[1], c, short, cat == 0))
         out = []
-        for k in (0, 1, 2, 3):
+        for k in (0, 1, 3, 2):
             cats[k].sort()
             out += cats[k][:1] if k == 3 else cats[k]
         return [(c, lab, tab) for _, _, c, lab, tab in out][:limit]
@@ -357,6 +359,9 @@ class Screen:
         return None
 
     def title(self):
+        if self.is_modal():
+            cand = sorted([n for n in self.nodes if label(n) and label(n).strip().lower() not in BARRIER and "EditText" not in n["cls"]], key=lambda n: (n["b"][1], n["b"][0]))
+            if cand: return label(cand[0]).split("\n")[0][:40]
         for n in self.nodes:                       # selected tab names the screen
             if n["sel"] and self.tab_name(n): return self.tab_name(n)[:40]
         def ok(n): return label(n) and "EditText" not in n["cls"] and "\n" not in label(n) and label(n).strip().lower() not in BARRIER
@@ -367,6 +372,15 @@ class Screen:
         if mids: return label(mids[0])[:40]
         anyl = [label(n).split("\n")[0] for n in self.nodes if ok(n)]
         return anyl[0][:40] if anyl else "screen"
+
+    def private_rects(self):
+        out = []
+        for n in self.nodes:
+            l = label(n)
+            if n["b"][2] - n["b"][0] < 20: continue
+            if "EditText" in n["cls"] and n["text"]: out.append(n["b"])
+            elif "\n" in l and not self.tab_name(n) and (n["b"][3] - n["b"][1]) < 0.3 * self.H: out.append(n["b"])
+        return out
 
     def features(self):
         def clean(n):
@@ -385,7 +399,8 @@ class Screen:
 # ---------------------------------------------------------------- explorer
 
 class Explorer:
-    def __init__(self, adb, pkg, log=print, max_shots=40, max_seconds=600, max_depth=3, stop=lambda: False):
+    def __init__(self, adb, pkg, log=print, max_shots=45, max_seconds=900, max_depth=3, stop=lambda: False, blur=True):
+        self.blur = blur
         self.adb, self.pkg, self.log = adb, pkg, log
         self.max_shots, self.max_seconds, self.max_depth, self.stop = max_shots, max_seconds, max_depth, stop
         self.shots = []      # dicts: png(bytes), title, path, features
@@ -432,13 +447,16 @@ class Explorer:
 
     def out_of_budget(self):
         return (self.stop() or self.abort or len(self.shots) >= self.max_shots or
-                time.time() - self.t0 > self.max_seconds or self.taps > 220)
+                time.time() - self.t0 > self.max_seconds or self.taps > 450)
 
     def known(self, s):
         return any(s.similar(o) for o in self.seen)
 
     def record(self, s, path):
         data = self.png()
+        if self.blur and Image is not None:
+            try: data = blur_regions(data, s.private_rects())
+            except Exception as e: self.log("blur failed: %s" % e)
         self.seen.append(s)
         self.shots.append({"png": data, "title": s.title(), "path": list(path), "features": s.features()})
         self.log("%d) %s" % (len(self.shots), s.title()))
@@ -492,6 +510,10 @@ class Explorer:
             if self.known(s):
                 cur = self.return_to(screen, taps)
                 continue
+            if not s.is_modal() and s.title() == screen.title() and not is_tab:
+                self.log("   (same screen, other filter: %s) skipped" % (lab or "?"))
+                self.seen.append(s)
+                continue
             self.record(s, path + [lab or "؟"])
             if depth + 1 < self.max_depth:
                 self.explore(s, path + [lab or "؟"], taps + [c], depth + 1, tabs=False, top=False)
@@ -520,6 +542,17 @@ class Explorer:
         return self.shots
 
 # ---------------------------------------------------------------- output
+
+def blur_regions(png, rects):
+    if not rects: return png
+    from PIL import ImageFilter
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    for x1, y1, x2, y2 in rects:
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(im.width, x2), min(im.height, y2)
+        if x2 > x1 and y2 > y1:
+            im.paste(im.crop((x1, y1, x2, y2)).filter(ImageFilter.GaussianBlur(18)), (x1, y1))
+    b = io.BytesIO(); im.save(b, "PNG"); return b.getvalue()
+
 
 def shrink(png, width=720, q=78):
     if Image is None: return png, "png"
@@ -575,7 +608,7 @@ def write_zip(out_zip, info, pkg, shots, debug=None, note=""):
     return os.path.getsize(out_zip)
 
 
-def process(adb, apk, pkg, install, log, stop=lambda: False, **kw):
+def process(adb, apk, pkg, install, log, stop=lambda: False, label=None, **kw):
     info = {}
     if apk:
         info = apk_info(apk)
@@ -589,6 +622,9 @@ def process(adb, apk, pkg, install, log, stop=lambda: False, **kw):
     if not pkg: raise RuntimeError("no package")
     if pkg not in adb.run("shell", "pm", "list", "packages", pkg):
         raise RuntimeError("التطبيق غير مثبت على الجوال: " + pkg)
+    if not apk:
+        v = re.search(r"versionName=(\S+)", adb.run("shell", "dumpsys", "package", pkg))
+        info = {"package": pkg, "version": v.group(1) if v else "", "label": label or "", "permissions": [], "activities": []}
     ex = Explorer(adb, pkg, log=log, stop=stop, **kw)
     shots = ex.run()
     process.extra = {"debug": ex.debug, "note": ex.abort}
@@ -643,6 +679,8 @@ def gui():
     tk.Entry(row, textvariable=apk_var, font=font).pack(side="left", fill="x", expand=True)
     tk.Button(row, text="اختر ملف APK", font=font, command=lambda: apk_var.set(filedialog.askopenfilename(filetypes=[("APK", "*.apk")]))).pack(side="left", padx=4)
     tk.Checkbutton(root, text="ثبّت الـAPK على الجوال أولاً (إذا ما تبي، علّم الخيار وخلّه فاضي وحدد التطبيق المثبت)", variable=inst_var, font=font).pack(anchor="e", padx=10)
+    blur_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(root, text="تمويه تلقائي لقوائم العملاء والحقول المكتوبة داخل اللقطات", variable=blur_var, font=font).pack(anchor="e", padx=10)
     row2 = tk.Frame(root); row2.pack(fill="x", padx=10, pady=4)
     tk.Label(row2, text="أو اختر تطبيقاً مثبتاً على الجوال:", font=font).pack(side="right")
     tk.Button(row2, text="حمّل قائمة التطبيقات", font=font, command=lambda: load_pk()).pack(side="right", padx=6)
@@ -693,7 +731,7 @@ def gui():
             a.serial = ds[0][0]; log("الجوال: " + a.serial)
             apk = apk_var.get().strip() or None
             pkg = pkg_var.get().strip() or None
-            info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"])
+            info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"], label=(apps.get(pkg) or ("",))[0], blur=blur_var.get())
             if not shots: log("لا توجد لقطات."); q.put(("done", None)); return
             q.put(("review", (info, pkg, shots)))
         except Exception as e:
@@ -753,7 +791,7 @@ def main():
     ap.add_argument("--apk"); ap.add_argument("--package"); ap.add_argument("--out", default="")
     ap.add_argument("--no-install", action="store_true"); ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--serial"); ap.add_argument("--adb"); ap.add_argument("--max-shots", type=int, default=40)
-    ap.add_argument("--max-seconds", type=int, default=600)
+    ap.add_argument("--max-seconds", type=int, default=900); ap.add_argument("--no-blur", action="store_true")
     a = ap.parse_args()
     if not (a.apk or a.package):
         return gui()
@@ -762,7 +800,7 @@ def main():
         ds = [d for d in adb.devices() if d[1] == "device"]
         if not ds: print("no device"); return 2
         adb.serial = ds[0][0]
-    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds)
+    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds, blur=not a.no_blur)
     out = a.out or (pkg.split(".")[-1] + "-screenshots.zip")
     if os.path.isdir(out): out = os.path.join(out, pkg.split(".")[-1] + "-screenshots.zip")
     print("saved", out, write_zip(out, info, pkg, shots, **process.extra), "bytes")
