@@ -16,12 +16,15 @@ except Exception:  # pragma: no cover
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
 
+BARRIER = ("رفض", "تمويه", "dismiss", "scrim")
+TAB_RE = re.compile(r"^(.*?)\s*\n\s*(علامة التبويب|Tab)\s*\d+\s*(من|of)\s*\d+", re.S)
+
 # Never press controls whose label matches this (Arabic + English).
 EXCLUDE = re.compile(
-    r"(delete|remove|send|logout|log out|sign out|signout|pay|purchase|buy|confirm|submit|reset|clear|erase|"
-    r"uninstall|wipe|transfer|withdraw|subscribe|call|"
+    r"(\bok\b|\bsave\b|\byes\b|\bpay|delete|remove|send|logout|log out|sign out|signout|purchase|buy|confirm|submit|reset|clear|erase|"
+    r"uninstall|wipe|transfer|withdraw|subscribe|\bcall|"
     r"حذف|مسح|ازالة|إزالة|ارسال|إرسال|خروج|تسجيل الخروج|دفع|شراء|تأكيد|تاكيد|اعتماد|تصفير|اتصال|"
-    r"سحب|تحويل|اشتراك|حفظ نهائي|تفعيل)", re.I)
+    r"سحب|تحويل|اشتراك|حفظ|موافق|نعم|تفعيل|واتساب|رسالة|مشاركة|طباعة|تصدير|بريد|whatsapp|\\bsms\\b|share|print|export|e-?mail)", re.I)
 
 # ---------------------------------------------------------------- APK manifest (binary XML)
 
@@ -300,13 +303,26 @@ class Screen:
         W = max([n["b"][2] for n in nodes] + [1]); H = max([n["b"][3] for n in nodes] + [1])
         self.W, self.H = W, H
 
+    def sel_tabs(self):
+        return sorted(self.tab_name(n) for n in self.nodes if n["sel"] and self.tab_name(n))
+
     def similar(self, other):
+        if self.sel_tabs() != other.sel_tabs(): return False
         a, b = self.sig, other.sig
         if not a and not b: return True
         return len(a & b) / max(1, len(a | b)) > 0.85
 
-    def targets(self, limit=12):
-        out, seen = [], set()
+    def is_modal(self):
+        return any(label(n).strip().lower() in BARRIER for n in self.nodes)
+
+    def tab_name(self, n):
+        m = TAB_RE.match(label(n))
+        return m.group(1).strip() if m else ""
+
+    def targets(self, limit=25, tabs=True, top=True):
+        if self.is_modal(): return []           # dialogs / sheets: photograph only, never press inside
+        cats = {0: [], 1: [], 2: [], 3: []}
+        seen = set()
         for n in self.nodes:
             x1, y1, x2, y2 = n["b"]
             if not n["enabled"] or x2 - x1 < 20 or y2 - y1 < 20: continue
@@ -319,21 +335,50 @@ class Screen:
             c = ((x1 + x2) // 2, (y1 + y2) // 2)
             if c in seen: continue
             seen.add(c)
-            out.append((y1 // 40, x1, c, lab))
-        out.sort()
-        return [(c, lab) for _, _, c, lab in out][:limit]
+            short = self.tab_name(n) or lab.replace("\n", " ")
+            if self.tab_name(n):
+                if not tabs: continue
+                cat = 0
+            elif "\n" in lab or len(lab) > 40: cat = 3
+            elif y1 < 0.16 * self.H: cat = 1
+            else: cat = 2
+            if cat == 1 and not top: continue
+            cats[cat].append((y1 // 40, x1, c, short, cat == 0))
+        out = []
+        for k in (0, 1, 2, 3):
+            cats[k].sort()
+            out += cats[k][:1] if k == 3 else cats[k]
+        return [(c, lab, tab) for _, _, c, lab, tab in out][:limit]
+
+    def selected_tab(self):
+        for n in self.nodes:
+            if n["sel"] and self.tab_name(n):
+                x1, y1, x2, y2 = n["b"]; return ((x1 + x2) // 2, (y1 + y2) // 2)
+        return None
 
     def title(self):
-        tops = [n for n in self.nodes if label(n) and n["b"][1] < 0.16 * self.H and "EditText" not in n["cls"]]
+        for n in self.nodes:                       # selected tab names the screen
+            if n["sel"] and self.tab_name(n): return self.tab_name(n)[:40]
+        def ok(n): return label(n) and "EditText" not in n["cls"] and "\n" not in label(n) and label(n).strip().lower() not in BARRIER
+        tops = [n for n in self.nodes if ok(n) and not n["click"] and n["b"][1] < 0.16 * self.H]
         tops.sort(key=lambda n: (n["b"][1], n["b"][0]))
         if tops: return label(tops[0])[:40]
-        anyl = [label(n) for n in self.nodes if label(n)]
+        mids = sorted([n for n in self.nodes if ok(n) and not n["click"]], key=lambda n: (n["b"][1], n["b"][0]))
+        if mids: return label(mids[0])[:40]
+        anyl = [label(n).split("\n")[0] for n in self.nodes if ok(n)]
         return anyl[0][:40] if anyl else "screen"
 
     def features(self):
-        buttons = [label(n) for n in self.nodes if n["click"] and label(n) and "EditText" not in n["cls"]]
-        fields = [label(n) or n["rid"].split("/")[-1] for n in self.nodes if "EditText" in n["cls"]]
-        texts = [label(n) for n in self.nodes if label(n) and not n["click"] and "EditText" not in n["cls"]]
+        def clean(n):
+            t = self.tab_name(n)
+            if t: return "تبويب: " + t
+            l = label(n)
+            return "" if ("\n" in l or len(l) > 40) else l      # list rows = customer data, left out
+        buttons = [clean(n) for n in self.nodes if n["click"] and label(n) and "EditText" not in n["cls"] and label(n).strip().lower() not in BARRIER]
+        buttons = [b for b in buttons if b]
+        fields = [n["desc"] or n["rid"].split("/")[-1] or "حقل" for n in self.nodes if "EditText" in n["cls"]]
+        texts = [clean(n) for n in self.nodes if label(n) and not n["click"] and "EditText" not in n["cls"] and label(n).strip().lower() not in BARRIER]
+        texts = [t for t in texts if t and not re.fullmatch(r"[\d,.\s]+", t)]
         uniq = lambda l: list(dict.fromkeys(l))
         return {"buttons": uniq(buttons)[:25], "fields": uniq(fields)[:15], "texts": uniq(texts)[:25]}
 
@@ -404,36 +449,40 @@ class Explorer:
             self.tap(c)
 
     def return_to(self, parent, taps):
-        self.back()
-        s = self.dump()
-        if s.similar(parent): return s
+        for _ in range(3):                      # first Back may only hide the keyboard
+            self.back()
+            s = self.dump()
+            if s.similar(parent): return s
+            if s.foreign or not s.nodes: break
         if s.foreign or not s.nodes: self.launch(); s = self.dump()
         if s.similar(parent): return s
         self.replay(taps)
         return self.dump()
 
-    def explore(self, screen, path, taps, depth):
-        for c, lab in screen.targets():
+    def explore(self, screen, path, taps, depth, tabs=True, top=True):
+        home_tab = screen.selected_tab()
+        for c, lab, is_tab in screen.targets(tabs=tabs, top=top):
             if self.out_of_budget(): return
             self.tap(c)
             s = self.dump()
-            if s.foreign or not s.nodes:       # left the app
-                self.foreign_streak += 1
+            if s.foreign or not s.nodes:       # left the app (chooser, permission dialog, lock screen...)
                 why = ("نوافذ أخرى: " + ", ".join(s.pkgs[:3])) if s.pkgs else ("تعذر قراءة الشاشة: " + (s.raw or "؟"))
                 self.log("   left the app (%s), coming back" % why)
                 if self.debug is None:
                     try: self.debug = self.png()
                     except Exception: pass
-                if self.foreign_streak >= 4:
-                    self.abort = ("توقفت: الشاشة صارت خارج التطبيق عدة مرات (%s). تأكد أن الجوال مفتوح وما فيه نافذة صلاحيات أو إشعار فوق التطبيق، "
-                                  "أو أن التطبيق يسمح بقراءة الشاشة." % why)
-                    self.log(self.abort); return
-                for _ in range(2):
+                recovered = False
+                for _ in range(3):
                     self.back()
                     s2 = self.dump()
-                    if not (s2.foreign or not s2.nodes): break
+                    if not (s2.foreign or not s2.nodes): recovered = True; break
+                if recovered: self.foreign_streak = 0
                 else:
+                    self.foreign_streak += 1
                     self.launch()
+                    if self.foreign_streak >= 3:
+                        self.abort = ("توقفت: الشاشة بقيت خارج التطبيق (%s). تأكد أن الجوال مفتوح وما فيه نافذة صلاحيات أو إشعار فوق التطبيق." % why)
+                        self.log(self.abort); return
                 cur = self.dump()
                 if not cur.similar(screen): self.replay(taps)
                 continue
@@ -445,9 +494,14 @@ class Explorer:
                 continue
             self.record(s, path + [lab or "؟"])
             if depth + 1 < self.max_depth:
-                self.explore(s, path + [lab or "؟"], taps + [c], depth + 1)
+                self.explore(s, path + [lab or "؟"], taps + [c], depth + 1, tabs=False, top=False)
             if self.out_of_budget(): return
-            self.return_to(screen, taps)
+            if is_tab and home_tab:             # tabs are siblings: switch back, never press Back (it would leave the app)
+                self.tap(home_tab)
+                cur = self.dump()
+                if not cur.similar(screen): self.return_to(screen, taps)
+            else:
+                self.return_to(screen, taps)
 
     def run(self):
         self.restart()
@@ -508,7 +562,7 @@ def build_features(info, pkg, shots):
 
 def write_zip(out_zip, info, pkg, shots, debug=None, note=""):
     for i, s in enumerate(shots, 1):
-        s["file"] = "%02d-screen.%s" % (i, s["ext"])
+        s["file"] = "%02d-%s.%s" % (i, re.sub(r"[\\/:*?\"<>|\s]+", "_", s["title"]).strip("_")[:30] or "screen", s["ext"])
     md, js = build_features(info, pkg, shots)
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for s in shots: z.writestr("screenshots/" + s["file"], s["data"])
