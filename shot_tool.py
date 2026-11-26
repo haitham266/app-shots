@@ -283,7 +283,7 @@ def parse_dump(xml_bytes):
         x1, y1, x2, y2 = map(int, m.groups())
         nodes.append({"cls": n.get("class", ""), "pkg": n.get("package", ""), "text": (n.get("text") or "").strip(),
                       "desc": (n.get("content-desc") or "").strip(), "rid": n.get("resource-id", ""),
-                      "click": n.get("clickable") == "true", "focus": n.get("focusable") == "true",
+                      "scroll": n.get("scrollable") == "true", "click": n.get("clickable") == "true", "focus": n.get("focusable") == "true",
                       "enabled": n.get("enabled") != "false", "sel": n.get("selected") == "true",
                       "b": (x1, y1, x2, y2)})
     return nodes
@@ -373,6 +373,19 @@ class Screen:
         anyl = [label(n).split("\n")[0] for n in self.nodes if ok(n)]
         return anyl[0][:40] if anyl else "screen"
 
+    def scroll_region(self):
+        """(x_center, top, bottom) of the area that scrolls; guessed if the app does not mark it."""
+        best = None
+        for n in self.nodes:
+            if n["scroll"]:
+                x1, y1, x2, y2 = n["b"]
+                if best is None or (x2 - x1) * (y2 - y1) > (best[2] - best[0]) * (best[3] - best[1]): best = n["b"]
+        if best and (best[3] - best[1]) > 0.25 * self.H:
+            return (best[0] + best[2]) // 2, best[1], best[3]
+        tabs = [n["b"][1] for n in self.nodes if self.tab_name(n)]
+        bottom = min(tabs) if tabs else int(self.H * 0.93)
+        return self.W // 2, int(self.H * 0.13), bottom
+
     def private_rects(self):
         out = []
         for n in self.nodes:
@@ -398,9 +411,61 @@ class Screen:
 
 # ---------------------------------------------------------------- explorer
 
+
+def _rowsig(png, W=216):
+    im = Image.open(io.BytesIO(png)).convert("L")
+    H = im.height
+    im = im.resize((W, H))
+    raw = im.tobytes()
+    return [raw[y * W:(y + 1) * W] for y in range(H)]
+
+
+def _plain(row): return len(set(row)) <= 3
+
+
+def find_shift(a, b, top, bottom):
+    """How many pixels the content moved up between screenshots a and b (row signatures), or None."""
+    idx = {}
+    for y in range(top, bottom):
+        if not _plain(a[y]): idx.setdefault(a[y], []).append(y)
+    votes = {}
+    for y in range(top, bottom, 2):
+        if _plain(b[y]): continue
+        for ya in idx.get(b[y], [])[:6]:
+            sh = ya - y
+            if sh >= 8: votes[sh] = votes.get(sh, 0) + 1
+    for sh, _ in sorted(votes.items(), key=lambda kv: -kv[1])[:3]:
+        n = ok = 0
+        for y in range(top, bottom - sh):
+            if _plain(b[y]): continue
+            n += 1; ok += (a[y + sh] == b[y])
+        if n >= 20 and ok >= 0.5 * n: return sh
+    return None
+
+
+def same_fraction(a, b, top, bottom):
+    n = ok = 0
+    for y in range(top, bottom):
+        if _plain(a[y]) and _plain(b[y]): continue
+        n += 1; ok += (a[y] == b[y])
+    return ok / n if n else 1.0
+
+
+def stitch(images, shifts, top, bottom):
+    """images: PIL RGB list (already blurred); shifts[i] = content shift between images[i] and images[i+1]."""
+    parts = [images[0].crop((0, 0, images[0].width, bottom))]
+    for im, sh in zip(images[1:], shifts):
+        parts.append(im.crop((0, bottom - sh, im.width, bottom)))
+    parts.append(images[-1].crop((0, bottom, images[-1].width, images[-1].height)))
+    H = sum(p.height for p in parts)
+    out = Image.new("RGB", (images[0].width, H)); y = 0
+    for p in parts: out.paste(p, (0, y)); y += p.height
+    return out
+
+
 class Explorer:
-    def __init__(self, adb, pkg, log=print, max_shots=45, max_seconds=900, max_depth=3, stop=lambda: False, blur=True):
-        self.blur = blur
+    def __init__(self, adb, pkg, log=print, max_shots=45, max_seconds=1500, max_depth=3, stop=lambda: False, blur=True, scroll=True, max_swipes=8):
+        self.blur = blur; self.scroll = scroll; self.max_swipes = max_swipes
         self.adb, self.pkg, self.log = adb, pkg, log
         self.max_shots, self.max_seconds, self.max_depth, self.stop = max_shots, max_seconds, max_depth, stop
         self.shots = []      # dicts: png(bytes), title, path, features
@@ -452,14 +517,71 @@ class Explorer:
     def known(self, s):
         return any(s.similar(o) for o in self.seen)
 
-    def record(self, s, path):
-        data = self.png()
+    def record(self, s, path, taps=()):
+        data = raw = self.png()
         if self.blur and Image is not None:
             try: data = blur_regions(data, s.private_rects())
             except Exception as e: self.log("blur failed: %s" % e)
         self.seen.append(s)
-        self.shots.append({"png": data, "title": s.title(), "path": list(path), "features": s.features()})
+        shot = {"png": data, "title": s.title(), "path": list(path), "features": s.features(), "pages": 1}
+        self.shots.append(shot)
         self.log("%d) %s" % (len(self.shots), s.title()))
+        if self.scroll and Image is not None and not s.is_modal():
+            try: self.scroll_capture(s, raw, shot, list(taps))
+            except Exception as e: self.log("   scroll failed: %s" % e)
+
+    def swipe(self, x, y1, y2, ms=700):
+        self.adb.run("shell", "input", "swipe", str(x), str(y1), str(x), str(y2), str(ms))
+        time.sleep(0.8)
+
+    def scroll_capture(self, s, raw0, shot, taps):
+        x, top, bottom = s.scroll_region()
+        h = bottom - top
+        if h < 300: return
+        rows = [_rowsig(raw0)]
+        imgs = [Image.open(io.BytesIO(shot["png"])).convert("RGB")]
+        shifts, extra, moved = [], {"buttons": [], "texts": []}, 0
+        fail = False; failraw = None
+        for i in range(self.max_swipes):
+            if self.stop(): break
+            self.swipe(x, top + int(h * 0.80), top + int(h * 0.25))
+            moved += 1
+            raw = self.png()
+            r = _rowsig(raw)
+            sh = find_shift(rows[-1], r, top, bottom)
+            if sh is None:
+                if same_fraction(rows[-1], r, top, bottom) >= 0.4:
+                    moved -= 1; break            # nothing moved: end of the list (or not scrollable)
+                fail = True; failraw = raw; break  # moved but could not align
+            blurred = raw
+            if self.blur:
+                try: blurred = blur_regions(raw, self.dump().private_rects())
+                except Exception: pass
+            else:
+                pass
+            rows.append(r); shifts.append(sh)
+            imgs.append(Image.open(io.BytesIO(blurred)).convert("RGB"))
+            if sh < 0.15 * h: break
+        if len(imgs) > 1:
+            long = stitch(imgs, shifts, top, bottom)
+            b = io.BytesIO(); long.save(b, "PNG")
+            shot["png"] = b.getvalue(); shot["pages"] = len(imgs)
+            self.log("   scrolled: %d screens stitched into one tall image%s" % (len(imgs), " (the rest could not be aligned)" if fail else ""))
+        elif fail and failraw is not None:
+            try:
+                if self.blur: failraw = blur_regions(failraw, self.dump().private_rects())
+            except Exception: pass
+            self.shots.append({"png": failraw, "title": shot["title"] + " (2)", "path": shot["path"] + ["scroll"],
+                               "features": {"buttons": [], "fields": [], "texts": []}, "pages": 1})
+            self.log("   scrolled but could not stitch, kept as a separate shot")
+        # go back to the top so later taps hit the right places
+        for _ in range(moved + 1):
+            self.swipe(x, top + int(h * 0.25), top + int(h * 0.80), 350)
+            r = _rowsig(self.png())
+            if same_fraction(rows[0], r, top, bottom) >= 0.9: break
+        cur = self.dump()
+        if not cur.similar(s):
+            self.replay(taps)
 
     def replay(self, taps):
         self.restart()
@@ -514,7 +636,7 @@ class Explorer:
                 self.log("   (same screen, other filter: %s) skipped" % (lab or "?"))
                 self.seen.append(s)
                 continue
-            self.record(s, path + [lab or "؟"])
+            self.record(s, path + [lab or "؟"], taps + [c])
             if depth + 1 < self.max_depth:
                 self.explore(s, path + [lab or "؟"], taps + [c], depth + 1, tabs=False, top=False)
             if self.out_of_budget(): return
@@ -537,7 +659,7 @@ class Explorer:
                           (", ".join(first.pkgs[:3]) or first.raw or "؟"))
             self.log(self.abort)
             return []
-        self.record(first, ["main"])
+        self.record(first, ["main"], [])
         self.explore(first, ["main"], [], 0)
         return self.shots
 
@@ -559,6 +681,8 @@ def shrink(png, width=720, q=78):
     im = Image.open(io.BytesIO(png)).convert("RGB")
     if im.width > width:
         im = im.resize((width, int(im.height * width / im.width)), Image.LANCZOS)
+    if im.height > 16000:                      # WebP size limit
+        im = im.resize((int(im.width * 16000 / im.height), 16000), Image.LANCZOS)
     b = io.BytesIO(); im.save(b, "WEBP", quality=q, method=6)
     return b.getvalue(), "webp"
 
@@ -582,6 +706,7 @@ def build_features(info, pkg, shots):
         f = s["features"]
         L += ["", "### %d. %s" % (i, s["title"]), "- الملف: screenshots/%s" % s["file"],
               "- الوصول إليها: " + " ← ".join(s["path"])]
+        if s.get("pages", 1) > 1: L.append("- صورة طويلة: %d شاشات متتالية بالتمرير" % s["pages"])
         if f["buttons"]: L.append("- الأزرار والقوائم: " + "، ".join(f["buttons"]))
         if f["fields"]: L.append("- الحقول: " + "، ".join(f["fields"]))
         if f["texts"]: L.append("- نصوص ظاهرة: " + "، ".join(f["texts"][:15]))
@@ -679,7 +804,8 @@ def gui():
     tk.Entry(row, textvariable=apk_var, font=font).pack(side="left", fill="x", expand=True)
     tk.Button(row, text="اختر ملف APK", font=font, command=lambda: apk_var.set(filedialog.askopenfilename(filetypes=[("APK", "*.apk")]))).pack(side="left", padx=4)
     tk.Checkbutton(root, text="ثبّت الـAPK على الجوال أولاً (إذا ما تبي، علّم الخيار وخلّه فاضي وحدد التطبيق المثبت)", variable=inst_var, font=font).pack(anchor="e", padx=10)
-    blur_var = tk.BooleanVar(value=True)
+    blur_var = tk.BooleanVar(value=True); scroll_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(root, text="التمرير لتصوير المحتوى اللي تحت الشاشة (صورة طويلة)", variable=scroll_var, font=font).pack(anchor="e", padx=10)
     tk.Checkbutton(root, text="تمويه تلقائي لقوائم العملاء والحقول المكتوبة داخل اللقطات", variable=blur_var, font=font).pack(anchor="e", padx=10)
     row2 = tk.Frame(root); row2.pack(fill="x", padx=10, pady=4)
     tk.Label(row2, text="أو اختر تطبيقاً مثبتاً على الجوال:", font=font).pack(side="right")
@@ -731,7 +857,7 @@ def gui():
             a.serial = ds[0][0]; log("الجوال: " + a.serial)
             apk = apk_var.get().strip() or None
             pkg = pkg_var.get().strip() or None
-            info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"], label=(apps.get(pkg) or ("",))[0], blur=blur_var.get())
+            info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"], label=(apps.get(pkg) or ("",))[0], blur=blur_var.get(), scroll=scroll_var.get())
             if not shots: log("لا توجد لقطات."); q.put(("done", None)); return
             q.put(("review", (info, pkg, shots)))
         except Exception as e:
@@ -791,7 +917,7 @@ def main():
     ap.add_argument("--apk"); ap.add_argument("--package"); ap.add_argument("--out", default="")
     ap.add_argument("--no-install", action="store_true"); ap.add_argument("--no-review", action="store_true")
     ap.add_argument("--serial"); ap.add_argument("--adb"); ap.add_argument("--max-shots", type=int, default=40)
-    ap.add_argument("--max-seconds", type=int, default=900); ap.add_argument("--no-blur", action="store_true")
+    ap.add_argument("--max-seconds", type=int, default=900); ap.add_argument("--no-blur", action="store_true"); ap.add_argument("--no-scroll", action="store_true")
     a = ap.parse_args()
     if not (a.apk or a.package):
         return gui()
@@ -800,7 +926,7 @@ def main():
         ds = [d for d in adb.devices() if d[1] == "device"]
         if not ds: print("no device"); return 2
         adb.serial = ds[0][0]
-    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds, blur=not a.no_blur)
+    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds, blur=not a.no_blur, scroll=not a.no_scroll)
     out = a.out or (pkg.split(".")[-1] + "-screenshots.zip")
     if os.path.isdir(out): out = os.path.join(out, pkg.split(".")[-1] + "-screenshots.zip")
     print("saved", out, write_zip(out, info, pkg, shots, **process.extra), "bytes")
