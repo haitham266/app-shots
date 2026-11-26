@@ -1,0 +1,37 @@
+name: build-windows-tool
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build deps
+        run: pip install pyinstaller pillow
+      - name: Get adb (platform-tools)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath pt
+          New-Item -ItemType Directory -Force adbbin | Out-Null
+          Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWinApi.dll, pt/platform-tools/AdbWinUsbApi.dll adbbin/
+      - name: Build
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name AppShots --add-binary "adbbin/adb.exe;." --add-binary "adbbin/AdbWinApi.dll;." --add-binary "adbbin/AdbWinUsbApi.dll;." --exclude-module numpy --exclude-module matplotlib --exclude-module scipy shot_tool.py
+          Compress-Archive -Path dist/AppShots -DestinationPath AppShots-windows.zip -CompressionLevel Optimal
+          (Get-Item AppShots-windows.zip).Length
+      - name: Publish to Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest AppShots-windows.zip --title "AppShots latest" --notes "Windows build"

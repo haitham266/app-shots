@@ -1,0 +1,500 @@
+# -*- coding: utf-8 -*-
+"""AppShots: take screenshots + a feature list of an Android app over USB (adb).
+
+Run with no arguments for the window, or from a terminal:
+  shot_tool.exe --apk app.apk --out result_folder --no-review
+  shot_tool.exe --package com.example.app
+"""
+import argparse, hashlib, io, json, os, re, struct, subprocess, sys, tempfile, time, zipfile
+import xml.etree.ElementTree as ET
+
+try:
+    from PIL import Image
+except Exception:  # pragma: no cover
+    Image = None
+
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
+
+# Never press controls whose label matches this (Arabic + English).
+EXCLUDE = re.compile(
+    r"(delete|remove|send|logout|log out|sign out|signout|pay|purchase|buy|confirm|submit|reset|clear|erase|"
+    r"uninstall|wipe|transfer|withdraw|subscribe|call|"
+    r"حذف|مسح|ازالة|إزالة|ارسال|إرسال|خروج|تسجيل الخروج|دفع|شراء|تأكيد|تاكيد|اعتماد|تصفير|اتصال|"
+    r"سحب|تحويل|اشتراك|حفظ نهائي|تفعيل)", re.I)
+
+# ---------------------------------------------------------------- APK manifest (binary XML)
+
+def _u16(b, o): return struct.unpack_from("<H", b, o)[0]
+def _u32(b, o): return struct.unpack_from("<I", b, o)[0]
+
+
+def _string_pool(b, off):
+    _t, hsize, size, count, _sc, flags, sstart, _st = struct.unpack_from("<HHIIIIII", b, off)
+    utf8 = bool(flags & 0x100)
+    offs = [_u32(b, off + hsize + 4 * i) for i in range(count)]
+    out = []
+    for so in offs:
+        p = off + sstart + so
+        try:
+            if utf8:
+                l = b[p]; p += 1
+                if l & 0x80: p += 1
+                bl = b[p]; p += 1
+                if bl & 0x80:
+                    bl = ((bl & 0x7F) << 8) | b[p + 1]; p += 1
+                out.append(b[p:p + bl].decode("utf-8", "replace"))
+            else:
+                l = _u16(b, p); p += 2
+                if l & 0x8000:
+                    l = ((l & 0x7FFF) << 16) | _u16(b, p); p += 2
+                out.append(b[p:p + 2 * l].decode("utf-16-le", "replace"))
+        except Exception:
+            out.append("")
+    return out, off + size
+
+
+def parse_axml(b):
+    """Return list of (tag, {attr: value}) from a compiled AndroidManifest.xml."""
+    pos = _u16(b, 2)  # file header size
+    strings = []
+    elems = []
+    while pos + 8 <= len(b):
+        t, hs, size = struct.unpack_from("<HHI", b, pos)
+        if size == 0: break
+        if t == 0x0001:
+            strings, _ = _string_pool(b, pos)
+        elif t == 0x0102:
+            name = _u32(b, pos + 20)
+            acount = _u16(b, pos + 28)
+            astart = pos + 16 + _u16(b, pos + 24)
+            attrs = {}
+            for i in range(acount):
+                a = astart + 20 * i
+                an, raw, dt, data = _u32(b, a + 4), _u32(b, a + 8), b[a + 15], _u32(b, a + 16)
+                key = strings[an] if an < len(strings) else str(an)
+                if raw != 0xFFFFFFFF and raw < len(strings): val = strings[raw]
+                elif dt == 0x03 and data < len(strings): val = strings[data]
+                elif dt == 0x12: val = bool(data)
+                elif dt == 0x01: val = "@0x%x" % data
+                else: val = data
+                attrs[key] = val
+            elems.append((strings[name] if name < len(strings) else "?", attrs))
+        pos += size
+    return elems
+
+
+def apk_info(path):
+    info = {"file": os.path.basename(path), "package": "", "version": "", "label": "", "permissions": [], "activities": [], "min_sdk": ""}
+    try:
+        with zipfile.ZipFile(path) as z:
+            elems = parse_axml(z.read("AndroidManifest.xml"))
+    except Exception as e:
+        info["error"] = str(e)
+        return info
+    for tag, a in elems:
+        if tag == "manifest":
+            info["package"] = str(a.get("package", ""))
+            info["version"] = str(a.get("versionName", ""))
+        elif tag == "uses-sdk": info["min_sdk"] = str(a.get("minSdkVersion", ""))
+        elif tag == "uses-permission": info["permissions"].append(str(a.get("name", "")).replace("android.permission.", ""))
+        elif tag == "application":
+            lab = a.get("label")
+            if isinstance(lab, str) and not lab.startswith("@"): info["label"] = lab
+        elif tag in ("activity", "activity-alias"):
+            info["activities"].append(str(a.get("name", "")).split(".")[-1])
+    return info
+
+# ---------------------------------------------------------------- adb
+
+class Adb:
+    def __init__(self, serial=None, exe=None, log=print):
+        self.serial, self.log = serial, log
+        self.exe = exe or self.find()
+
+    @staticmethod
+    def find():
+        for d in (RES_DIR, os.path.join(RES_DIR, "platform-tools"), APP_DIR, os.path.join(APP_DIR, "platform-tools")):
+            for n in ("adb.exe", "adb"):
+                p = os.path.join(d, n)
+                if os.path.isfile(p): return p
+        return "adb"
+
+    def run(self, *args, timeout=60, binary=False):
+        cmd = [self.exe] + (["-s", self.serial] if self.serial else []) + list(args)
+        flags = 0x08000000 if os.name == "nt" else 0  # no console window
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags)
+        return r.stdout if binary else r.stdout.decode("utf-8", "replace")
+
+    def devices(self):
+        out = self.run("devices")
+        res = []
+        for ln in out.splitlines()[1:]:
+            p = ln.split()
+            if len(p) >= 2: res.append((p[0], p[1]))
+        return res
+
+# ---------------------------------------------------------------- screen model
+
+def parse_dump(xml_bytes):
+    txt = xml_bytes.decode("utf-8", "replace")
+    i, j = txt.find("<?xml"), txt.rfind("</hierarchy>")
+    if i < 0 or j < 0: return None
+    try:
+        root = ET.fromstring(txt[i:j + len("</hierarchy>")])
+    except ET.ParseError:
+        return None
+    nodes = []
+    for n in root.iter("node"):
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds", ""))
+        if not m: continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        nodes.append({"cls": n.get("class", ""), "pkg": n.get("package", ""), "text": (n.get("text") or "").strip(),
+                      "desc": (n.get("content-desc") or "").strip(), "rid": n.get("resource-id", ""),
+                      "click": n.get("clickable") == "true", "focus": n.get("focusable") == "true",
+                      "enabled": n.get("enabled") != "false", "sel": n.get("selected") == "true",
+                      "b": (x1, y1, x2, y2)})
+    return nodes
+
+
+def label(n): return n["text"] or n["desc"]
+
+
+class Screen:
+    def __init__(self, nodes, pkg):
+        self.pkg = pkg
+        self.nodes = [n for n in nodes if n["pkg"] == pkg]
+        self.foreign = bool(nodes) and not self.nodes
+        self.sig = set((n["cls"].split(".")[-1], label(n)) for n in self.nodes if label(n))
+        W = max([n["b"][2] for n in nodes] + [1]); H = max([n["b"][3] for n in nodes] + [1])
+        self.W, self.H = W, H
+
+    def similar(self, other):
+        a, b = self.sig, other.sig
+        if not a and not b: return True
+        return len(a & b) / max(1, len(a | b)) > 0.85
+
+    def targets(self, limit=12):
+        out, seen = [], set()
+        for n in self.nodes:
+            x1, y1, x2, y2 = n["b"]
+            if not n["enabled"] or x2 - x1 < 20 or y2 - y1 < 20: continue
+            if (x2 - x1) * (y2 - y1) > 0.8 * self.W * self.H: continue
+            if "EditText" in n["cls"]: continue
+            if not (n["click"] or (n["focus"] and label(n) and "Edit" not in n["cls"])): continue
+            lab = label(n)
+            if lab and EXCLUDE.search(lab): continue
+            if n["rid"] and EXCLUDE.search(n["rid"].split("/")[-1]): continue
+            c = ((x1 + x2) // 2, (y1 + y2) // 2)
+            if c in seen: continue
+            seen.add(c)
+            out.append((y1 // 40, x1, c, lab))
+        out.sort()
+        return [(c, lab) for _, _, c, lab in out][:limit]
+
+    def title(self):
+        tops = [n for n in self.nodes if label(n) and n["b"][1] < 0.16 * self.H and "EditText" not in n["cls"]]
+        tops.sort(key=lambda n: (n["b"][1], n["b"][0]))
+        if tops: return label(tops[0])[:40]
+        anyl = [label(n) for n in self.nodes if label(n)]
+        return anyl[0][:40] if anyl else "screen"
+
+    def features(self):
+        buttons = [label(n) for n in self.nodes if n["click"] and label(n) and "EditText" not in n["cls"]]
+        fields = [label(n) or n["rid"].split("/")[-1] for n in self.nodes if "EditText" in n["cls"]]
+        texts = [label(n) for n in self.nodes if label(n) and not n["click"] and "EditText" not in n["cls"]]
+        uniq = lambda l: list(dict.fromkeys(l))
+        return {"buttons": uniq(buttons)[:25], "fields": uniq(fields)[:15], "texts": uniq(texts)[:25]}
+
+# ---------------------------------------------------------------- explorer
+
+class Explorer:
+    def __init__(self, adb, pkg, log=print, max_shots=40, max_seconds=600, max_depth=3, stop=lambda: False):
+        self.adb, self.pkg, self.log = adb, pkg, log
+        self.max_shots, self.max_seconds, self.max_depth, self.stop = max_shots, max_seconds, max_depth, stop
+        self.shots = []      # dicts: png(bytes), title, path, features
+        self.seen = []       # Screen objects
+        self.t0 = time.time()
+        self.taps = 0
+
+    # low level
+    def launch(self):
+        self.adb.run("shell", "monkey", "-p", self.pkg, "-c", "android.intent.category.LAUNCHER", "1")
+        time.sleep(2.5)
+
+    def restart(self):
+        self.adb.run("shell", "am", "force-stop", self.pkg)
+        time.sleep(0.5)
+        self.launch()
+
+    def dump(self):
+        for _ in range(3):
+            self.adb.run("shell", "uiautomator", "dump", "/sdcard/hm_ui.xml")
+            nodes = parse_dump(self.adb.run("exec-out", "cat", "/sdcard/hm_ui.xml", binary=True))
+            if nodes is not None: return Screen(nodes, self.pkg)
+            time.sleep(0.7)
+        return Screen([], self.pkg)
+
+    def tap(self, c):
+        self.taps += 1
+        self.adb.run("shell", "input", "tap", str(c[0]), str(c[1]))
+        time.sleep(1.0)
+
+    def back(self):
+        self.adb.run("shell", "input", "keyevent", "4")
+        time.sleep(0.8)
+
+    def png(self):
+        return self.adb.run("exec-out", "screencap", "-p", binary=True, timeout=30)
+
+    def out_of_budget(self):
+        return (self.stop() or len(self.shots) >= self.max_shots or
+                time.time() - self.t0 > self.max_seconds or self.taps > 220)
+
+    def known(self, s):
+        return any(s.similar(o) for o in self.seen)
+
+    def record(self, s, path):
+        data = self.png()
+        self.seen.append(s)
+        self.shots.append({"png": data, "title": s.title(), "path": list(path), "features": s.features()})
+        self.log("%d) %s" % (len(self.shots), s.title()))
+
+    def replay(self, taps):
+        self.restart()
+        for c in taps:
+            self.tap(c)
+
+    def return_to(self, parent, taps):
+        self.back()
+        s = self.dump()
+        if s.similar(parent): return s
+        if s.foreign or not s.nodes: self.launch(); s = self.dump()
+        if s.similar(parent): return s
+        self.replay(taps)
+        return self.dump()
+
+    def explore(self, screen, path, taps, depth):
+        for c, lab in screen.targets():
+            if self.out_of_budget(): return
+            self.tap(c)
+            s = self.dump()
+            if s.foreign or not s.nodes:       # left the app
+                self.log("   left the app, coming back")
+                self.back()
+                s2 = self.dump()
+                if s2.foreign or not s2.nodes: self.launch()
+                cur = self.dump()
+                if not cur.similar(screen): self.replay(taps)
+                continue
+            if s.similar(screen):
+                continue                        # nothing changed
+            if self.known(s):
+                cur = self.return_to(screen, taps)
+                continue
+            self.record(s, path + [lab or "؟"])
+            if depth + 1 < self.max_depth:
+                self.explore(s, path + [lab or "؟"], taps + [c], depth + 1)
+            if self.out_of_budget(): return
+            self.return_to(screen, taps)
+
+    def run(self):
+        self.restart()
+        first = self.dump()
+        if first.foreign or not first.nodes:
+            self.launch(); first = self.dump()
+        self.record(first, ["main"])
+        self.explore(first, ["main"], [], 0)
+        return self.shots
+
+# ---------------------------------------------------------------- output
+
+def shrink(png, width=720, q=78):
+    if Image is None: return png, "png"
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    if im.width > width:
+        im = im.resize((width, int(im.height * width / im.width)), Image.LANCZOS)
+    b = io.BytesIO(); im.save(b, "WEBP", quality=q, method=6)
+    return b.getvalue(), "webp"
+
+
+def is_black(png):
+    if Image is None: return False
+    im = Image.open(io.BytesIO(png)).convert("L").resize((16, 16))
+    return im.getextrema()[1] < 12
+
+
+def build_features(info, pkg, shots):
+    L = ["# قائمة ميزات التطبيق (مستخرجة تلقائياً)", "",
+         "> مستخرجة آلياً من الشاشات المرئية فقط. ما تعمله كل وظيفة فعلياً لازم يُراجع قبل النشر.", "",
+         "## معلومات التطبيق", "- الاسم: %s" % (info.get("label") or pkg), "- الحزمة: %s" % pkg,
+         "- الإصدار: %s" % (info.get("version") or "؟")]
+    if info.get("permissions"): L.append("- الصلاحيات: " + "، ".join(info["permissions"]))
+    if info.get("activities"): L.append("- الشاشات المعرّفة في التطبيق: " + "، ".join(dict.fromkeys(info["activities"])))
+    L += ["", "## الشاشات"]
+    data = []
+    for i, s in enumerate(shots, 1):
+        f = s["features"]
+        L += ["", "### %d. %s" % (i, s["title"]), "- الملف: screenshots/%s" % s["file"],
+              "- الوصول إليها: " + " ← ".join(s["path"])]
+        if f["buttons"]: L.append("- الأزرار والقوائم: " + "، ".join(f["buttons"]))
+        if f["fields"]: L.append("- الحقول: " + "، ".join(f["fields"]))
+        if f["texts"]: L.append("- نصوص ظاهرة: " + "، ".join(f["texts"][:15]))
+        data.append({"index": i, "file": s["file"], "title": s["title"], "path": s["path"], **f})
+    L += ["", "## مسودة وصف (للمراجعة)", ""]
+    for i, s in enumerate(shots, 1):
+        b = s["features"]["buttons"][:6]
+        L.append("- شاشة «%s»%s" % (s["title"], (": فيها " + "، ".join(b)) if b else ""))
+    return "\n".join(L) + "\n", {"app": info, "package": pkg, "screens": data}
+
+
+def write_zip(out_zip, info, pkg, shots):
+    for i, s in enumerate(shots, 1):
+        s["file"] = "%02d-screen.%s" % (i, s["ext"])
+    md, js = build_features(info, pkg, shots)
+    with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
+        for s in shots: z.writestr("screenshots/" + s["file"], s["data"])
+        z.writestr("features.md", md.encode("utf-8"))
+        z.writestr("features.json", json.dumps(js, ensure_ascii=False, indent=1).encode("utf-8"))
+    return os.path.getsize(out_zip)
+
+
+def process(adb, apk, pkg, install, log, stop=lambda: False, **kw):
+    info = {}
+    if apk:
+        info = apk_info(apk)
+        pkg = pkg or info.get("package")
+        log("APK: %s %s" % (pkg, info.get("version", "")))
+        if install:
+            out = adb.run("install", "-r", apk, timeout=180)
+            log("install: " + out.strip().splitlines()[-1] if out.strip() else "install: no output")
+            if "Success" not in out:
+                log("لم يتم التثبيت (قد يكون موقّعاً بمفتاح مختلف). سأستخدم النسخة المثبتة إن وجدت.")
+    if not pkg: raise RuntimeError("no package")
+    if pkg not in adb.run("shell", "pm", "list", "packages", pkg):
+        raise RuntimeError("التطبيق غير مثبت على الجوال: " + pkg)
+    shots = Explorer(adb, pkg, log=log, stop=stop, **kw).run()
+    for s in shots:
+        if is_black(s["png"]): log("تنبيه: شاشة «%s» سوداء (التطبيق يمنع لقطات الشاشة)" % s["title"])
+        s["data"], s["ext"] = shrink(s["png"])
+    return info, pkg, shots
+
+# ---------------------------------------------------------------- GUI
+
+def gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    import threading, queue
+    root = tk.Tk(); root.title("AppShots - لقطات التطبيقات")
+    root.geometry("760x560")
+    q = queue.Queue(); state = {"stop": False, "adb": None}
+    apk_var, inst_var = tk.StringVar(), tk.BooleanVar(value=True)
+    pkg_var = tk.StringVar()
+    font = ("Segoe UI", 11)
+    tk.Label(root, text="1) وصّل الجوال بالكيبل وفعّل خيار تصحيح USB ثم اقبل رسالة السماح", font=font, anchor="e").pack(fill="x", padx=10, pady=(10, 2))
+    row = tk.Frame(root); row.pack(fill="x", padx=10, pady=4)
+    tk.Entry(row, textvariable=apk_var, font=font).pack(side="left", fill="x", expand=True)
+    tk.Button(row, text="اختر ملف APK", font=font, command=lambda: apk_var.set(filedialog.askopenfilename(filetypes=[("APK", "*.apk")]))).pack(side="left", padx=4)
+    tk.Checkbutton(root, text="ثبّت الـAPK على الجوال أولاً (إذا ما تبي، علّم الخيار وخلّه فاضي وحدد التطبيق المثبت)", variable=inst_var, font=font).pack(anchor="e", padx=10)
+    row2 = tk.Frame(root); row2.pack(fill="x", padx=10, pady=4)
+    cb = ttk.Combobox(row2, textvariable=pkg_var, font=font, width=50); cb.pack(side="left")
+    def load_pk():
+        try:
+            a = Adb(); d = a.devices()
+            if not d: messagebox.showwarning("AppShots", "ما وجدت جوال. تأكد من الكيبل وتصحيح USB."); return
+            a.serial = d[0][0]
+            out = a.run("shell", "pm", "list", "packages", "-3")
+            cb["values"] = sorted(l.split(":", 1)[1].strip() for l in out.splitlines() if ":" in l)
+        except Exception as e: messagebox.showerror("AppShots", str(e))
+    tk.Button(row2, text="أو: اختر تطبيقاً مثبتاً", font=font, command=load_pk).pack(side="left", padx=4)
+    logbox = tk.Text(root, height=18, font=("Consolas", 10)); logbox.pack(fill="both", expand=True, padx=10, pady=6)
+    btns = tk.Frame(root); btns.pack(pady=6)
+    start = tk.Button(btns, text="ابدأ", font=("Segoe UI", 12, "bold"), width=14)
+    start.pack(side="left", padx=6)
+    tk.Button(btns, text="إيقاف", font=font, command=lambda: state.update(stop=True)).pack(side="left", padx=6)
+
+    def log(m): q.put(("log", str(m)))
+
+    def work():
+        try:
+            a = Adb(log=log); ds = [d for d in a.devices() if d[1] == "device"]
+            if not ds:
+                log("ما وجدت جوال جاهز. افتح الجوال، اقبل رسالة 'السماح بتصحيح USB'، وجرب مرة ثانية."); q.put(("done", None)); return
+            a.serial = ds[0][0]; log("الجوال: " + a.serial)
+            apk = apk_var.get().strip() or None
+            pkg = pkg_var.get().strip() or None
+            info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"])
+            q.put(("review", (info, pkg, shots)))
+        except Exception as e:
+            log("خطأ: %s" % e); q.put(("done", None))
+
+    def review(info, pkg, shots):
+        w = tk.Toplevel(root); w.title("راجع اللقطات: ألغِ التحديد عن أي لقطة فيها بيانات حساسة"); w.geometry("900x640")
+        canvas = tk.Canvas(w); sb = tk.Scrollbar(w, command=canvas.yview); canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); canvas.pack(fill="both", expand=True)
+        inner = tk.Frame(canvas); canvas.create_window((0, 0), window=inner, anchor="nw")
+        vars_, imgs = [], []
+        from PIL import ImageTk
+        for i, s in enumerate(shots):
+            im = Image.open(io.BytesIO(s["png"])).convert("RGB"); im.thumbnail((160, 280))
+            ph = ImageTk.PhotoImage(im); imgs.append(ph)
+            f = tk.Frame(inner, bd=1, relief="solid"); f.grid(row=i // 5, column=i % 5, padx=4, pady=4)
+            tk.Label(f, image=ph).pack()
+            v = tk.BooleanVar(value=True); vars_.append(v)
+            tk.Checkbutton(f, text=s["title"][:22], variable=v).pack()
+        inner.update_idletasks(); canvas.configure(scrollregion=canvas.bbox("all"))
+        def save():
+            keep = [s for s, v in zip(shots, vars_) if v.get()]
+            out = filedialog.asksaveasfilename(defaultextension=".zip", initialfile=(pkg.split(".")[-1] + "-screenshots.zip"), filetypes=[("ZIP", "*.zip")])
+            if not out: return
+            size = write_zip(out, info, pkg, keep)
+            messagebox.showinfo("AppShots", "تم الحفظ: %s\nالحجم: %.1f MB" % (out, size / 1048576))
+            w.destroy()
+            try: os.startfile(os.path.dirname(out))
+            except Exception: pass
+        tk.Button(w, text="حفظ ملف ZIP", font=("Segoe UI", 12, "bold"), command=save).pack(side="bottom", pady=6)
+        w.imgs = imgs
+
+    def poll():
+        try:
+            while True:
+                k, v = q.get_nowait()
+                if k == "log": logbox.insert("end", v + "\n"); logbox.see("end")
+                elif k == "review":
+                    start.config(state="normal"); review(*v)
+                elif k == "done": start.config(state="normal")
+        except queue.Empty: pass
+        root.after(200, poll)
+
+    def go():
+        if not apk_var.get().strip() and not pkg_var.get().strip():
+            messagebox.showwarning("AppShots", "اختر ملف APK أو تطبيقاً مثبتاً"); return
+        state["stop"] = False; start.config(state="disabled"); logbox.delete("1.0", "end")
+        threading.Thread(target=work, daemon=True).start()
+    start.config(command=go)
+    poll(); root.mainloop()
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apk"); ap.add_argument("--package"); ap.add_argument("--out", default="")
+    ap.add_argument("--no-install", action="store_true"); ap.add_argument("--no-review", action="store_true")
+    ap.add_argument("--serial"); ap.add_argument("--adb"); ap.add_argument("--max-shots", type=int, default=40)
+    ap.add_argument("--max-seconds", type=int, default=600)
+    a = ap.parse_args()
+    if not (a.apk or a.package):
+        return gui()
+    adb = Adb(serial=a.serial, exe=a.adb)
+    if not adb.serial:
+        ds = [d for d in adb.devices() if d[1] == "device"]
+        if not ds: print("no device"); return 2
+        adb.serial = ds[0][0]
+    info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds)
+    out = a.out or (pkg.split(".")[-1] + "-screenshots.zip")
+    if os.path.isdir(out): out = os.path.join(out, pkg.split(".")[-1] + "-screenshots.zip")
+    print("saved", out, write_zip(out, info, pkg, shots), "bytes")
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
