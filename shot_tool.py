@@ -101,9 +101,138 @@ def apk_info(path):
         elif tag == "application":
             lab = a.get("label")
             if isinstance(lab, str) and not lab.startswith("@"): info["label"] = lab
+            else: info["label"] = apk_visual(path)[0]
         elif tag in ("activity", "activity-alias"):
             info["activities"].append(str(a.get("name", "")).split(".")[-1])
     return info
+
+
+# ---------------------------------------------------------------- resources.arsc (label + icon)
+
+class Arsc:
+    def __init__(self, b):
+        self.b = b
+        self.types = {}   # typeId -> list of (chunk_pos, config_off)
+        pos = _u16(b, 2)
+        self.strings, _ = _string_pool(b, pos) if _u16(b, pos) == 1 else ([], 0)
+        pos += _u32(b, pos + 4)
+        while pos + 8 <= len(b):
+            t, hs, size = struct.unpack_from("<HHI", b, pos)
+            if size == 0: break
+            if t == 0x0200 and _u32(b, pos + 8) == 0x7F:
+                p = pos + hs
+                end = pos + size
+                while p + 8 <= end:
+                    t2, hs2, sz2 = struct.unpack_from("<HHI", b, p)
+                    if sz2 == 0: break
+                    if t2 == 0x0201:
+                        self.types.setdefault(b[p + 8], []).append(p)
+                    p += sz2
+            pos += size
+
+    def _entry(self, p, idx):
+        b = self.b
+        cnt = _u32(b, p + 12)
+        if idx >= cnt or b[p + 9] & 3: return None   # sparse/offset16 not supported
+        off = _u32(b, p + _u16(b, p + 2) + 4 * idx)
+        if off == 0xFFFFFFFF: return None
+        e = p + _u32(b, p + 16) + off
+        if _u16(b, e + 2) & 1: return None            # complex
+        return b[e + 11], _u32(b, e + 12)
+
+    def resolve(self, rid, prefer="default", depth=0):
+        if depth > 6 or (rid >> 24) != 0x7F: return None
+        tid, idx = (rid >> 16) & 0xFF, rid & 0xFFFF
+        cands = []
+        for p in self.types.get(tid, []):
+            v = self._entry(p, idx)
+            if v is None: continue
+            cfg = p + 20
+            lang, dens = _u16(self.b, cfg + 8), _u16(self.b, cfg + 14)
+            cands.append((lang, dens, v))
+        if not cands: return None
+        if prefer == "density":
+            real = [c for c in cands if c[1] not in (0, 0xFFFE, 0xFFFF)]
+            c = max(real, key=lambda c: c[1]) if real else cands[0]
+        else:
+            c = next((c for c in cands if c[0] == 0), cands[0])
+        dt, data = c[2]
+        if dt == 0x01: return self.resolve(data, prefer, depth + 1)
+        return dt, data
+
+    def string(self, rid):
+        v = self.resolve(rid)
+        if v and v[0] == 3 and v[1] < len(self.strings): return self.strings[v[1]]
+        return ""
+
+    def path(self, rid):
+        v = self.resolve(rid, "density")
+        if v and v[0] == 3 and v[1] < len(self.strings): return self.strings[v[1]]
+        return ""
+
+
+def _rid(v):
+    try: return int(v[3:], 16) if isinstance(v, str) and v.startswith("@0x") else None
+    except Exception: return None
+
+
+def apk_visual(path):
+    """(label, PIL image or None) read from an APK file. Best effort."""
+    label, icon = "", None
+    try:
+        z = zipfile.ZipFile(path)
+        elems = parse_axml(z.read("AndroidManifest.xml"))
+        app = next((a for t, a in elems if t == "application"), {})
+        arsc = Arsc(z.read("resources.arsc")) if "resources.arsc" in z.namelist() else None
+        lab = app.get("label")
+        if isinstance(lab, str) and not lab.startswith("@"): label = lab
+        elif arsc and _rid(lab): label = arsc.string(_rid(lab))
+        if Image is None: return label, None
+
+        def load_png(p):
+            return Image.open(io.BytesIO(z.read(p))).convert("RGBA")
+
+        def drawable(ref):
+            """image for a drawable resource ref, or ('color', rgba), or None"""
+            rid = _rid(ref)
+            if rid is None or arsc is None: return None
+            v = arsc.resolve(rid, "density")
+            if not v: return None
+            if 0x1C <= v[0] <= 0x1F:
+                c = v[1]; return ("color", ((c >> 16) & 255, (c >> 8) & 255, c & 255, 255))
+            p = arsc.strings[v[1]] if v[0] == 3 and v[1] < len(arsc.strings) else ""
+            if p.endswith((".png", ".webp")):
+                try: return load_png(p)
+                except Exception: return None
+            return None
+
+        ic = app.get("icon")
+        p = arsc.path(_rid(ic)) if (arsc and _rid(ic)) else (ic if isinstance(ic, str) else "")
+        if p.endswith((".png", ".webp")):
+            icon = load_png(p)
+        elif p.endswith(".xml"):
+            ad = parse_axml(z.read(p))
+            parts = {t: a.get("drawable") for t, a in ad if t in ("background", "foreground")}
+            bg, fg = drawable(parts.get("background")), drawable(parts.get("foreground"))
+            if isinstance(fg, Image.Image):
+                S = 432
+                canvas = Image.new("RGBA", (S, S), (255, 255, 255, 255))
+                if isinstance(bg, tuple): canvas = Image.new("RGBA", (S, S), bg[1])
+                elif isinstance(bg, Image.Image): canvas = bg.resize((S, S))
+                canvas.alpha_composite(fg.resize((S, S)))
+                m = S // 6
+                icon = canvas.crop((m, m, S - m, S - m))
+        if icon is None:   # fallback: biggest launcher-looking png
+            best = None
+            for n in z.namelist():
+                if n.startswith("res/") and n.endswith((".png", ".webp")) and re.search(r"(launcher|icon|logo)", n, re.I) and not re.search(r"foreground|background|notif|small|round", n, re.I):
+                    if best is None or z.getinfo(n).file_size > z.getinfo(best).file_size: best = n
+            if best: icon = load_png(best)
+    except Exception:
+        pass
+    if icon is not None:
+        icon = icon.copy(); icon.thumbnail((48, 48))
+    return label, icon
 
 # ---------------------------------------------------------------- adb
 
@@ -163,6 +292,8 @@ def label(n): return n["text"] or n["desc"]
 class Screen:
     def __init__(self, nodes, pkg):
         self.pkg = pkg
+        self.raw = ""
+        self.pkgs = sorted(set(n["pkg"] for n in nodes if n["pkg"]))
         self.nodes = [n for n in nodes if n["pkg"] == pkg]
         self.foreign = bool(nodes) and not self.nodes
         self.sig = set((n["cls"].split(".")[-1], label(n)) for n in self.nodes if label(n))
@@ -216,6 +347,10 @@ class Explorer:
         self.seen = []       # Screen objects
         self.t0 = time.time()
         self.taps = 0
+        self.last_err = ""
+        self.foreign_streak = 0
+        self.abort = ""
+        self.debug = None
 
     # low level
     def launch(self):
@@ -229,11 +364,14 @@ class Explorer:
 
     def dump(self):
         for _ in range(3):
-            self.adb.run("shell", "uiautomator", "dump", "/sdcard/hm_ui.xml")
-            nodes = parse_dump(self.adb.run("exec-out", "cat", "/sdcard/hm_ui.xml", binary=True))
+            out = self.adb.run("shell", "uiautomator", "dump", "/sdcard/hm_ui.xml")
+            raw = self.adb.run("exec-out", "cat", "/sdcard/hm_ui.xml", binary=True)
+            nodes = parse_dump(raw)
             if nodes is not None: return Screen(nodes, self.pkg)
+            self.last_err = (out or "")[:200].strip() or raw[:200].decode("utf-8", "replace").strip()
             time.sleep(0.7)
-        return Screen([], self.pkg)
+        s = Screen([], self.pkg); s.raw = self.last_err
+        return s
 
     def tap(self, c):
         self.taps += 1
@@ -248,7 +386,7 @@ class Explorer:
         return self.adb.run("exec-out", "screencap", "-p", binary=True, timeout=30)
 
     def out_of_budget(self):
-        return (self.stop() or len(self.shots) >= self.max_shots or
+        return (self.stop() or self.abort or len(self.shots) >= self.max_shots or
                 time.time() - self.t0 > self.max_seconds or self.taps > 220)
 
     def known(self, s):
@@ -280,13 +418,26 @@ class Explorer:
             self.tap(c)
             s = self.dump()
             if s.foreign or not s.nodes:       # left the app
-                self.log("   left the app, coming back")
-                self.back()
-                s2 = self.dump()
-                if s2.foreign or not s2.nodes: self.launch()
+                self.foreign_streak += 1
+                why = ("نوافذ أخرى: " + ", ".join(s.pkgs[:3])) if s.pkgs else ("تعذر قراءة الشاشة: " + (s.raw or "؟"))
+                self.log("   left the app (%s), coming back" % why)
+                if self.debug is None:
+                    try: self.debug = self.png()
+                    except Exception: pass
+                if self.foreign_streak >= 4:
+                    self.abort = ("توقفت: الشاشة صارت خارج التطبيق عدة مرات (%s). تأكد أن الجوال مفتوح وما فيه نافذة صلاحيات أو إشعار فوق التطبيق، "
+                                  "أو أن التطبيق يسمح بقراءة الشاشة." % why)
+                    self.log(self.abort); return
+                for _ in range(2):
+                    self.back()
+                    s2 = self.dump()
+                    if not (s2.foreign or not s2.nodes): break
+                else:
+                    self.launch()
                 cur = self.dump()
                 if not cur.similar(screen): self.replay(taps)
                 continue
+            self.foreign_streak = 0
             if s.similar(screen):
                 continue                        # nothing changed
             if self.known(s):
@@ -303,6 +454,13 @@ class Explorer:
         first = self.dump()
         if first.foreign or not first.nodes:
             self.launch(); first = self.dump()
+        if first.foreign or not first.nodes:
+            try: self.debug = self.png()
+            except Exception: pass
+            self.abort = ("ما قدرت أقرأ شاشة التطبيق بعد تشغيله (%s). افتح الجوال وتأكد أن التطبيق يفتح، وجرب مرة ثانية." %
+                          (", ".join(first.pkgs[:3]) or first.raw or "؟"))
+            self.log(self.abort)
+            return []
         self.record(first, ["main"])
         self.explore(first, ["main"], [], 0)
         return self.shots
@@ -348,12 +506,16 @@ def build_features(info, pkg, shots):
     return "\n".join(L) + "\n", {"app": info, "package": pkg, "screens": data}
 
 
-def write_zip(out_zip, info, pkg, shots):
+def write_zip(out_zip, info, pkg, shots, debug=None, note=""):
     for i, s in enumerate(shots, 1):
         s["file"] = "%02d-screen.%s" % (i, s["ext"])
     md, js = build_features(info, pkg, shots)
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for s in shots: z.writestr("screenshots/" + s["file"], s["data"])
+        if note: md = "> تنبيه: " + note + "\n\n" + md
+        if debug:
+            d, ext = shrink(debug)
+            z.writestr("debug/outside-app.%s" % ext, d)
         z.writestr("features.md", md.encode("utf-8"))
         z.writestr("features.json", json.dumps(js, ensure_ascii=False, indent=1).encode("utf-8"))
     return os.path.getsize(out_zip)
@@ -373,11 +535,42 @@ def process(adb, apk, pkg, install, log, stop=lambda: False, **kw):
     if not pkg: raise RuntimeError("no package")
     if pkg not in adb.run("shell", "pm", "list", "packages", pkg):
         raise RuntimeError("التطبيق غير مثبت على الجوال: " + pkg)
-    shots = Explorer(adb, pkg, log=log, stop=stop, **kw).run()
+    ex = Explorer(adb, pkg, log=log, stop=stop, **kw)
+    shots = ex.run()
+    process.extra = {"debug": ex.debug, "note": ex.abort}
     for s in shots:
         if is_black(s["png"]): log("تنبيه: شاشة «%s» سوداء (التطبيق يمنع لقطات الشاشة)" % s["title"])
         s["data"], s["ext"] = shrink(s["png"])
     return info, pkg, shots
+
+
+def list_apps(adb, log=print, cb=lambda pkg, label, icon: None, stop=lambda: False):
+    """Installed third-party apps with real name + icon (read from each app's APK, cached)."""
+    cache = os.path.join(tempfile.gettempdir(), "AppShots_cache"); os.makedirs(cache, exist_ok=True)
+    pkgs = sorted(l.split(":", 1)[1].strip() for l in adb.run("shell", "pm", "list", "packages", "-3").splitlines() if ":" in l)
+    for pkg in pkgs:
+        if stop(): return
+        label, icon = "", None
+        try:
+            path = next((l.split(":", 1)[1].strip() for l in adb.run("shell", "pm", "path", pkg).splitlines() if l.strip().startswith("package:") and l.strip().endswith("base.apk")), "")
+            if not path:
+                path = next((l.split(":", 1)[1].strip() for l in adb.run("shell", "pm", "path", pkg).splitlines() if ":" in l), "")
+            size = adb.run("shell", "stat", "-c", "%s", path).strip() if path else ""
+            key = os.path.join(cache, re.sub(r"[^\w.]", "_", pkg) + "_" + re.sub(r"\D", "", size))
+            if os.path.exists(key + ".json"):
+                label = json.load(open(key + ".json", encoding="utf-8")).get("label", "")
+                if os.path.exists(key + ".png") and Image: icon = Image.open(key + ".png").convert("RGBA")
+            elif path and size.isdigit() and int(size) < 250 * 1048576:
+                tmp = key + ".apk"
+                adb.run("pull", path, tmp, timeout=300)
+                if os.path.exists(tmp):
+                    label, icon = apk_visual(tmp)
+                    os.remove(tmp)
+                    json.dump({"label": label}, open(key + ".json", "w", encoding="utf-8"), ensure_ascii=False)
+                    if icon is not None: icon.save(key + ".png")
+        except Exception as e:
+            log("app list: %s: %s" % (pkg, e))
+        cb(pkg, label, icon)
 
 # ---------------------------------------------------------------- GUI
 
@@ -386,7 +579,7 @@ def gui():
     from tkinter import filedialog, messagebox, ttk
     import threading, queue
     root = tk.Tk(); root.title("AppShots - لقطات التطبيقات")
-    root.geometry("760x560")
+    root.geometry("780x700")
     q = queue.Queue(); state = {"stop": False, "adb": None}
     apk_var, inst_var = tk.StringVar(), tk.BooleanVar(value=True)
     pkg_var = tk.StringVar()
@@ -397,17 +590,40 @@ def gui():
     tk.Button(row, text="اختر ملف APK", font=font, command=lambda: apk_var.set(filedialog.askopenfilename(filetypes=[("APK", "*.apk")]))).pack(side="left", padx=4)
     tk.Checkbutton(root, text="ثبّت الـAPK على الجوال أولاً (إذا ما تبي، علّم الخيار وخلّه فاضي وحدد التطبيق المثبت)", variable=inst_var, font=font).pack(anchor="e", padx=10)
     row2 = tk.Frame(root); row2.pack(fill="x", padx=10, pady=4)
-    cb = ttk.Combobox(row2, textvariable=pkg_var, font=font, width=50); cb.pack(side="left")
+    tk.Label(row2, text="أو اختر تطبيقاً مثبتاً على الجوال:", font=font).pack(side="right")
+    tk.Button(row2, text="حمّل قائمة التطبيقات", font=font, command=lambda: load_pk()).pack(side="right", padx=6)
+    flt = tk.StringVar(); tk.Entry(row2, textvariable=flt, font=font, width=18).pack(side="left")
+    tk.Label(row2, text="بحث:", font=font).pack(side="left", padx=4)
+    ttk.Style().configure("Apps.Treeview", rowheight=44, font=font)
+    tree = ttk.Treeview(root, style="Apps.Treeview", show="tree", height=6, selectmode="browse")
+    tree.pack(fill="x", padx=10)
+    apps = {}; icons = {}
+    def refresh(*_):
+        f = flt.get().strip().lower()
+        for p, (lab, ic) in apps.items():
+            vis = (not f) or f in lab.lower() or f in p.lower()
+            if vis and not tree.exists(p):
+                tree.insert("", "end", iid=p, text="  %s   (%s)" % (lab or p, p), image=ic)
+            elif not vis and tree.exists(p): tree.delete(p)
+    flt.trace_add("write", refresh)
+    tree.bind("<<TreeviewSelect>>", lambda e: pkg_var.set(tree.selection()[0]) if tree.selection() else None)
+    def add_app(pkg, lab, im):
+        from PIL import ImageTk, Image as PI
+        if im is None:
+            im = PI.new("RGBA", (40, 40), (90, 110, 160, 255))
+        ph = ImageTk.PhotoImage(im.resize((40, 40))); icons[pkg] = ph
+        apps[pkg] = (lab, ph); refresh()
     def load_pk():
         try:
-            a = Adb(); d = a.devices()
+            a = Adb(); d = [x for x in a.devices() if x[1] == "device"]
             if not d: messagebox.showwarning("AppShots", "ما وجدت جوال. تأكد من الكيبل وتصحيح USB."); return
             a.serial = d[0][0]
-            out = a.run("shell", "pm", "list", "packages", "-3")
-            cb["values"] = sorted(l.split(":", 1)[1].strip() for l in out.splitlines() if ":" in l)
-        except Exception as e: messagebox.showerror("AppShots", str(e))
-    tk.Button(row2, text="أو: اختر تطبيقاً مثبتاً", font=font, command=load_pk).pack(side="left", padx=4)
-    logbox = tk.Text(root, height=18, font=("Consolas", 10)); logbox.pack(fill="both", expand=True, padx=10, pady=6)
+        except Exception as e: messagebox.showerror("AppShots", str(e)); return
+        for i in tree.get_children(): tree.delete(i)
+        apps.clear()
+        log("جاري تحميل أسماء وأيقونات التطبيقات (أول مرة تاخذ دقيقة أو أكثر، بعدها سريع)...")
+        threading.Thread(target=lambda: list_apps(a, log, lambda p, l, i: q.put(("app", (p, l, i)))), daemon=True).start()
+    logbox = tk.Text(root, height=10, font=("Consolas", 10)); logbox.pack(fill="both", expand=True, padx=10, pady=6)
     btns = tk.Frame(root); btns.pack(pady=6)
     start = tk.Button(btns, text="ابدأ", font=("Segoe UI", 12, "bold"), width=14)
     start.pack(side="left", padx=6)
@@ -424,6 +640,7 @@ def gui():
             apk = apk_var.get().strip() or None
             pkg = pkg_var.get().strip() or None
             info, pkg, shots = process(a, apk, pkg, inst_var.get(), log, stop=lambda: state["stop"])
+            if not shots: log("لا توجد لقطات."); q.put(("done", None)); return
             q.put(("review", (info, pkg, shots)))
         except Exception as e:
             log("خطأ: %s" % e); q.put(("done", None))
@@ -447,7 +664,7 @@ def gui():
             keep = [s for s, v in zip(shots, vars_) if v.get()]
             out = filedialog.asksaveasfilename(defaultextension=".zip", initialfile=(pkg.split(".")[-1] + "-screenshots.zip"), filetypes=[("ZIP", "*.zip")])
             if not out: return
-            size = write_zip(out, info, pkg, keep)
+            size = write_zip(out, info, pkg, keep, **process.extra)
             messagebox.showinfo("AppShots", "تم الحفظ: %s\nالحجم: %.1f MB" % (out, size / 1048576))
             w.destroy()
             try: os.startfile(os.path.dirname(out))
@@ -460,6 +677,7 @@ def gui():
             while True:
                 k, v = q.get_nowait()
                 if k == "log": logbox.insert("end", v + "\n"); logbox.see("end")
+                elif k == "app": add_app(*v)
                 elif k == "review":
                     start.config(state="normal"); review(*v)
                 elif k == "done": start.config(state="normal")
@@ -493,7 +711,7 @@ def main():
     info, pkg, shots = process(adb, a.apk, a.package, not a.no_install, print, max_shots=a.max_shots, max_seconds=a.max_seconds)
     out = a.out or (pkg.split(".")[-1] + "-screenshots.zip")
     if os.path.isdir(out): out = os.path.join(out, pkg.split(".")[-1] + "-screenshots.zip")
-    print("saved", out, write_zip(out, info, pkg, shots), "bytes")
+    print("saved", out, write_zip(out, info, pkg, shots, **process.extra), "bytes")
 
 
 if __name__ == "__main__":

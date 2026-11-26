@@ -23,7 +23,9 @@ elif cmd == "shell":
     s = a[1:]
     if s[0] == "uiautomator": 
         cur = st["stack"][-1]
-        nodes = SCR[cur] if st["in"] else [n("Launcher",(0,0,1080,2340),False,"x","com.launcher")]
+        st["d"] = st.get("d", 0) + 1; save()
+        blk = os.environ.get("FAKE_BLOCK") or (os.environ.get("FAKE_AFTER") and st["d"] > int(os.environ["FAKE_AFTER"]))
+        nodes = SCR[cur] if (st["in"] and not blk) else [n("Launcher",(0,0,1080,2340),False,"x","com.launcher")]
         open("/tmp/fake_ui.xml","w").write('<?xml version="1.0"?><hierarchy rotation="0">'+"".join(nodes)+'</hierarchy>\nUI hierchary dumped')
     elif s[0] == "monkey": st["in"] = True; save()
     elif s[0] == "am": st["stack"] = ["home"]; st["in"] = False; save()
@@ -38,7 +40,10 @@ elif cmd == "shell":
         if len(st["stack"]) > 1: st["stack"].pop()
         else: st["in"] = False
         save()
-    elif s[0] == "pm": print("package:" + P)
+    elif s[0] == "pm" and s[1] == "path": print("package:/data/app/x/base.apk")
+    elif s[0] == "pm": print("package:" + P + "\npackage:com.other.app")
+    elif s[0] == "stat": print("68802139")
+elif cmd == "pull": import shutil; shutil.copy("/tmp/acc.apk", a[2])
 elif cmd == "exec-out":
     if a[1] == "cat": sys.stdout.buffer.write(open("/tmp/fake_ui.xml","rb").read())
     else:
